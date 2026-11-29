@@ -14,6 +14,7 @@ use zbus::fdo::PropertiesProxy;
 use zbus::proxy;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
+use crate::history::Sample;
 use crate::state::{BatterySnapshot, ChargeLimit, ChargeState};
 
 const SERVICE: &str = "org.freedesktop.UPower";
@@ -37,6 +38,13 @@ trait Upower {
 )]
 trait Device {
     fn enable_charge_threshold(&self, enabled: bool) -> zbus::Result<()>;
+
+    fn get_history(
+        &self,
+        kind: &str,
+        timespan: u32,
+        resolution: u32,
+    ) -> zbus::Result<Vec<(u32, f64, u32)>>;
 }
 
 type Props = HashMap<String, OwnedValue>;
@@ -93,6 +101,8 @@ async fn try_read() -> zbus::Result<Option<BatterySnapshot>> {
         limit,
         time_to_empty: get(&props, "TimeToEmpty").unwrap_or(0),
         time_to_full: get(&props, "TimeToFull").unwrap_or(0),
+        energy: get(&props, "Energy").unwrap_or(0.0),
+        energy_rate: get(&props, "EnergyRate").unwrap_or(0.0),
         energy_full: get(&props, "EnergyFull").unwrap_or(0.0),
         energy_full_design: get(&props, "EnergyFullDesign").unwrap_or(0.0),
         cycle_count: get::<i32>(&props, "ChargeCycles")
@@ -130,6 +140,47 @@ pub async fn set_charge_limit(enabled: bool) -> Result<(), String> {
     write.await.map_err(|e| e.to_string())
 }
 
+/// Ladestand und Leistung aus der UPower-Historie (ohne root lesbar).
+pub async fn read_history(timespan: u32) -> Vec<Sample> {
+    let read = async {
+        let conn = zbus::Connection::system().await?;
+        let upower = UpowerProxy::new(&conn).await?;
+        let Some((path, _)) = find_battery(&conn, &upower).await? else {
+            return Ok(Vec::new());
+        };
+        let device = DeviceProxy::builder(&conn).path(path)?.build().await?;
+        let charge = device.get_history("charge", timespan, 5000).await?;
+        let rate = device.get_history("rate", timespan, 5000).await?;
+        zbus::Result::Ok(merge_history(charge, rate))
+    };
+    read.await.unwrap_or_default()
+}
+
+/// Zustand 1 = lädt, 4 = voll, 5 = wartet am Netzteil; 0 = unbrauchbar.
+fn merge_history(mut charge: Vec<(u32, f64, u32)>, mut rate: Vec<(u32, f64, u32)>) -> Vec<Sample> {
+    charge.sort_by_key(|c| c.0);
+    rate.sort_by_key(|r| r.0);
+    let mut rates = rate.into_iter().peekable();
+    let mut watts = None;
+    charge
+        .into_iter()
+        .filter(|&(_, _, state)| state != 0)
+        .map(|(time, percent, state)| {
+            while let Some(r) = rates.next_if(|r| r.0 <= time) {
+                watts = Some((r.0, r.1));
+            }
+            Sample {
+                time: u64::from(time),
+                percent,
+                watts: watts.filter(|w| time - w.0 <= 300).map(|w| w.1),
+                plugged_in: matches!(state, 1 | 4 | 5),
+                cpu: None,
+                brightness: None,
+            }
+        })
+        .collect()
+}
+
 pub fn battery_subscription() -> Subscription<BatterySnapshot> {
     Subscription::run_with_id(
         "battery-status-upower",
@@ -146,6 +197,23 @@ pub fn battery_subscription() -> Subscription<BatterySnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_is_merged_by_time() {
+        let samples = merge_history(
+            vec![(200, 51.0, 1), (100, 50.0, 2), (150, 0.0, 0)],
+            vec![(90, 9.0, 2), (190, 30.0, 1)],
+        );
+        assert_eq!(samples.len(), 2);
+        assert_eq!(
+            (samples[0].watts, samples[0].plugged_in),
+            (Some(9.0), false)
+        );
+        assert_eq!(
+            (samples[1].watts, samples[1].plugged_in),
+            (Some(30.0), true)
+        );
+    }
 
     /// Nur lesend, gegen das echte System: `cargo test -- --ignored --nocapture`.
     #[tokio::test]

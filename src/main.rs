@@ -1,9 +1,13 @@
 mod app;
 mod config;
+mod estimate;
+mod history;
 mod i18n;
 mod notify;
 mod state;
+mod system;
 mod upower;
+mod windows;
 
 fn main() -> cosmic::iced::Result {
     tracing_subscriber::fmt()
@@ -19,7 +23,11 @@ fn main() -> cosmic::iced::Result {
         eprintln!("{}", fl!("env-warning"));
     }
 
-    cosmic::applet::run::<app::AppModel>(())
+    match std::env::args().nth(1).as_deref() {
+        Some("--settings") => windows::settings::run(),
+        Some("--battery") => windows::battery::run(),
+        _ => cosmic::applet::run::<app::AppModel>(()),
+    }
 }
 
 fn is_cosmic_session() -> bool {

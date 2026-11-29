@@ -26,7 +26,6 @@ pub struct Config {
     pub warning_cooldown_min: u64,
     /// "Einmalig 100 %" läuft; die Begrenzung muss danach wieder an.
     pub full_once: bool,
-    pub show_health: bool,
     /// Farbzustand zusätzlich als Text/Symbol ausgeben (A11y).
     pub a11y_badges: bool,
     /// High-Contrast: keine Verläufe, klare Farben und Rahmen.
@@ -44,7 +43,6 @@ impl Default for Config {
             warn_critical: 10,
             warning_cooldown_min: 5,
             full_once: false,
-            show_health: true,
             a11y_badges: true,
             a11y_high_contrast: false,
         }
@@ -87,6 +85,15 @@ impl Config {
         let tmp = path.with_extension("toml.tmp");
         std::fs::write(&tmp, contents).map_err(|e| e.to_string())?;
         std::fs::rename(tmp, path).map_err(|e| e.to_string())
+    }
+
+    /// Lesen, ändern, speichern. Applet und Fenster schreiben dieselbe Datei;
+    /// so überschreibt keiner veraltete Werte des anderen.
+    pub fn update(change: impl FnOnce(&mut Self)) -> Self {
+        let mut config = Self::load();
+        change(&mut config);
+        config.persist();
+        config
     }
 
     pub fn sanitize(&mut self) {

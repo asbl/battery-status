@@ -5,16 +5,20 @@ use cosmic::prelude::*;
 use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::theme;
 use cosmic::widget;
+use std::process::{Child, Command};
 use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::config::{ColorMode, Config};
+use crate::config::Config;
+use crate::estimate::{self, PowerAverage};
 use crate::fl;
+use crate::history::{self, CpuLoad};
 use crate::state::{
     Alert, BatterySnapshot, ChargeControl, ChargeState, DisplayColor, HealthGrade, StatusKind,
     Warner, Write, display_color, format_duration, status_badge, status_kind,
 };
+use crate::system::{self, SystemState};
 use crate::{notify, upower};
 
 /// Eingebettetes Icon – funktioniert unabhängig vom Installationspfad.
@@ -35,26 +39,35 @@ pub struct AppModel {
     status_message: Option<String>,
     config_mtime: Option<SystemTime>,
     popup: Option<Id>,
+    system: SystemState,
+    /// Zielwert in Prozent, solange der Regler benutzt wird.
+    brightness_target: Option<i32>,
+    brightness_writing: bool,
+    average: PowerAverage,
+    cpu: CpuLoad,
+    settings_window: Option<Child>,
+    battery_window: Option<Child>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Battery(BatterySnapshot),
     LimitWritten(Result<(), String>),
+    System(SystemState),
+    SetProfile(String),
+    ProfileWritten(Result<(), String>),
+    SetBrightness(i32),
+    ReleaseBrightness,
+    BrightnessWritten(i32, Result<(), String>),
+    Record,
     TogglePopup(Rectangle),
     PopupClosed(Id),
     Surface(cosmic::surface::Action),
-    SetShowPercentage(bool),
-    SetColorMode(ColorMode),
-    SetWarnings(bool),
-    SetA11yBadges(bool),
-    SetHighContrast(bool),
-    SetShowHealth(bool),
     SetLimit(bool),
-    StartFullOnce,
-    CancelFullOnce,
+    SetFullOnce(bool),
     ConfigChanged,
     OpenSettings,
+    OpenBattery,
     Noop,
 }
 
@@ -93,8 +106,16 @@ impl cosmic::Application for AppModel {
             status_message: None,
             config_mtime: config_mtime(),
             popup: None,
+            system: SystemState::default(),
+            brightness_target: None,
+            brightness_writing: false,
+            average: PowerAverage::default(),
+            cpu: CpuLoad::default(),
+            settings_window: None,
+            battery_window: None,
         };
-        (app, Task::none())
+        let prepare = Task::perform(history::prepare(), |()| cosmic::Action::App(Message::Noop));
+        (app, prepare)
     }
 
     fn on_close_requested(&self, id: Id) -> Option<Self::Message> {
@@ -256,48 +277,62 @@ impl cosmic::Application for AppModel {
                 return Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Surface(action)));
             }
 
-            Message::SetShowPercentage(value) => {
-                self.config.show_percentage = value;
-                self.config.persist();
+            Message::System(state) => self.system = state,
+
+            Message::SetProfile(profile) => {
+                self.system.active_profile = Some(profile.clone());
+                return Task::perform(system::set_profile(profile), |r| {
+                    cosmic::Action::App(Message::ProfileWritten(r))
+                });
             }
 
-            Message::SetColorMode(mode) => {
-                self.config.color_mode = mode;
-                self.config.persist();
+            Message::ProfileWritten(result) => {
+                self.report(result);
+                return Task::perform(system::read_state(), |s| {
+                    cosmic::Action::App(Message::System(s))
+                });
             }
 
-            Message::SetWarnings(value) => {
-                self.config.warnings_enabled = value;
-                self.config.persist();
+            Message::SetBrightness(percent) => {
+                self.brightness_target = Some(percent);
+                return self.write_brightness(percent);
             }
 
-            Message::SetA11yBadges(value) => {
-                self.config.a11y_badges = value;
-                self.config.persist();
+            Message::ReleaseBrightness => {
+                if !self.brightness_writing {
+                    self.brightness_target = None;
+                }
             }
 
-            Message::SetHighContrast(value) => {
-                self.config.a11y_high_contrast = value;
-                self.config.persist();
+            // Nie zwei Schreibvorgänge gleichzeitig; der neueste Wert folgt.
+            Message::BrightnessWritten(percent, result) => {
+                self.brightness_writing = false;
+                if let (Some((_, max)), true) = (self.system.brightness, result.is_ok()) {
+                    self.system.brightness = Some((raw_brightness(percent, max), max));
+                }
+                let ok = result.is_ok();
+                self.report(result);
+                match self.brightness_target {
+                    Some(target) if ok && target != percent => {
+                        return self.write_brightness(target);
+                    }
+                    _ => self.brightness_target = None,
+                }
             }
 
-            Message::SetShowHealth(value) => {
-                self.config.show_health = value;
-                self.config.persist();
-            }
+            Message::Record => self.record(),
 
             Message::SetLimit(enabled) => {
                 let write = self.control.set_limit(enabled);
                 return self.run_write(write);
             }
 
-            Message::StartFullOnce => {
-                let write = self.control.start_full_once(&self.snapshot);
-                return self.run_write(write);
-            }
-
-            Message::CancelFullOnce => {
-                let write = self.control.cancel_full_once();
+            Message::SetFullOnce(on) => {
+                let write = if on {
+                    self.control.start_full_once(&self.snapshot)
+                } else {
+                    self.control.cancel_full_once()
+                };
                 return self.run_write(write);
             }
 
@@ -311,14 +346,13 @@ impl cosmic::Application for AppModel {
             }
 
             Message::OpenSettings => {
-                return Task::perform(
-                    async {
-                        let _ = std::process::Command::new("cosmic-settings")
-                            .arg("power")
-                            .spawn();
-                    },
-                    |()| cosmic::Action::App(Message::Noop),
-                );
+                open_window(&mut self.settings_window, "--settings");
+                return self.close_popup();
+            }
+
+            Message::OpenBattery => {
+                open_window(&mut self.battery_window, "--battery");
+                return self.close_popup();
             }
 
             Message::Noop => {}
@@ -341,7 +375,9 @@ impl cosmic::Application for AppModel {
                 }
             }),
         );
-        Subscription::batch([battery, config])
+        let system = system::system_subscription().map(Message::System);
+        let record = cosmic::iced::time::every(Duration::from_secs(60)).map(|_| Message::Record);
+        Subscription::batch([battery, config, system, record])
     }
 
     fn style(&self) -> Option<cosmic::iced_runtime::Appearance> {
@@ -360,6 +396,11 @@ impl AppModel {
             return Task::none();
         }
         let previous = self.last_valid.replace(self.snapshot.clone());
+        self.average.push(
+            history::now(),
+            self.snapshot.energy_rate,
+            self.snapshot.plugged_in,
+        );
         let alert = self.warner.observe(
             previous.as_ref(),
             &self.snapshot,
@@ -391,10 +432,93 @@ impl AppModel {
     }
 
     fn sync_full_once(&mut self) {
-        if self.config.full_once != self.control.full_once {
-            self.config.full_once = self.control.full_once;
-            self.config.persist();
+        let full_once = self.control.full_once;
+        if self.config.full_once != full_once {
+            self.config = Config::update(|c| c.full_once = full_once);
         }
+    }
+
+    fn report(&mut self, result: Result<(), String>) {
+        if let Err(e) = result {
+            tracing::warn!("Änderung fehlgeschlagen: {e}");
+            self.status_message = Some(fl!("status-error"));
+        }
+    }
+
+    fn write_brightness(&mut self, percent: i32) -> Task<cosmic::Action<Message>> {
+        let Some((_, max)) = self.system.brightness else {
+            return Task::none();
+        };
+        if self.brightness_writing {
+            return Task::none();
+        }
+        self.brightness_writing = true;
+        Task::perform(
+            system::set_brightness(raw_brightness(percent, max)),
+            move |r| cosmic::Action::App(Message::BrightnessWritten(percent, r)),
+        )
+    }
+
+    fn close_popup(&mut self) -> Task<cosmic::Action<Message>> {
+        match self.popup.take() {
+            Some(id) => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Surface(
+                destroy_popup(id),
+            ))),
+            None => Task::none(),
+        }
+    }
+
+    fn record(&mut self) {
+        let cpu = self.cpu.sample();
+        let s = &self.snapshot;
+        if !s.available {
+            return;
+        }
+        let time = history::now();
+        history::record(&history::Sample {
+            time,
+            percent: s.percent,
+            watts: Some(s.energy_rate),
+            plugged_in: s.plugged_in,
+            cpu,
+            brightness: self
+                .system
+                .brightness
+                .map(|(v, max)| f64::from(v) / f64::from(max) * 100.0),
+        });
+        if s.energy_full > 0.0 {
+            history::record_capacity(history::Capacity {
+                time,
+                full_wh: s.energy_full,
+                cycles: s.cycle_count,
+            });
+        }
+    }
+
+    /// "ca. 3:30 h bis leer" bzw. "ca. 40 min bis 80 %".
+    fn remaining(&self) -> Option<String> {
+        let s = &self.snapshot;
+        if !s.available {
+            return None;
+        }
+        let watts = self.average.watts()?;
+        if !s.plugged_in {
+            let time = format_duration(estimate::time_to_empty(s.energy, watts)?);
+            return Some(fl!("time-remaining", time = time));
+        }
+        if s.state != ChargeState::Charging {
+            return None;
+        }
+        let target = match s.limit {
+            Some(l) if l.enabled => l.end,
+            _ => 100,
+        };
+        let secs = estimate::time_to_charge(s.percent, f64::from(target), s.energy_full, watts)?;
+        Some(fl!(
+            "time-to-target",
+            time = format_duration(secs),
+            target = (i64::from(target))
+        ))
     }
 
     fn run_write(&mut self, write: Option<Write>) -> Task<cosmic::Action<Message>> {
@@ -431,7 +555,7 @@ fn status_text(kind: StatusKind) -> String {
     }
 }
 
-fn health_grade_text(grade: HealthGrade) -> String {
+pub fn health_grade_text(grade: HealthGrade) -> String {
     match grade {
         HealthGrade::Good => fl!("health-good"),
         HealthGrade::Fair => fl!("health-fair"),
@@ -452,16 +576,31 @@ fn color_value(color: DisplayColor, theme: &cosmic::Theme) -> Color {
     }
 }
 
-/// Zeile mit Beschriftung links und Steuerelement rechts.
-fn label_row<'a>(label: String, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    padded_control(
-        widget::row()
-            .push(widget::text::body(label).width(Length::Fill))
-            .push(control)
-            .align_y(cosmic::iced::alignment::Vertical::Center)
-            .spacing(8.0),
-    )
-    .into()
+fn raw_brightness(percent: i32, max: i32) -> i32 {
+    (i64::from(max) * i64::from(percent.clamp(1, 100)) / 100).max(1) as i32
+}
+
+/// Startet das eigene Programm als Fenster, höchstens einmal je Art.
+fn open_window(child: &mut Option<Child>, argument: &str) {
+    if child
+        .as_mut()
+        .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    // Die Panel-Sockets gehören nur dem Applet.
+    match Command::new(exe)
+        .arg(argument)
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("X_PRIVILEGED_WAYLAND_SOCKET")
+        .spawn()
+    {
+        Ok(c) => *child = Some(c),
+        Err(e) => tracing::warn!("Fenster konnte nicht geöffnet werden: {e}"),
+    }
 }
 
 fn divider<'a>() -> Element<'a, Message> {
@@ -473,21 +612,15 @@ fn divider<'a>() -> Element<'a, Message> {
 
 fn header_section(state: &AppModel) -> Element<'_, Message> {
     let snapshot = &state.snapshot;
-    let kind = state.current_kind();
-    let headline = if snapshot.available {
-        format!("{} · {:.0}%", status_text(kind), snapshot.percent)
-    } else {
-        status_text(kind)
-    };
-    let mut column = widget::column().push(widget::text::heading(headline));
+    let mut details = status_text(state.current_kind());
     if snapshot.available {
-        if snapshot.state == ChargeState::Charging && snapshot.time_to_full > 0 {
-            let time = format_duration(snapshot.time_to_full);
-            column = column.push(widget::text::caption(fl!("time-to-full", time = time)));
-        } else if snapshot.time_to_empty > 0 {
-            let time = format_duration(snapshot.time_to_empty);
-            column = column.push(widget::text::caption(fl!("time-remaining", time = time)));
-        }
+        details = format!("{:.0} % · {details}", snapshot.percent);
+    }
+    let mut column = widget::column()
+        .push(widget::text::heading(fl!("header-battery")))
+        .push(widget::text::body(details));
+    if let Some(remaining) = state.remaining() {
+        column = column.push(widget::text::caption(remaining));
     }
     if let Some(message) = &state.status_message {
         column = column.push(
@@ -500,8 +633,89 @@ fn header_section(state: &AppModel) -> Element<'_, Message> {
     padded_control(column).into()
 }
 
-fn charge_limit_section<'a>(
+fn profile_text(profile: &str) -> String {
+    match profile {
+        "power-saver" => fl!("profile-power-saver"),
+        "balanced" => fl!("profile-balanced"),
+        "performance" => fl!("profile-performance"),
+        other => other.to_string(),
+    }
+}
+
+fn profile_section<'a>(
     mut content: widget::Column<'a, Message>,
+    state: &'a AppModel,
+) -> widget::Column<'a, Message> {
+    content = content.push(padded_control(widget::text::heading(fl!(
+        "header-profiles"
+    ))));
+    let active = state.system.active_profile.as_deref();
+    for name in &state.system.profiles {
+        let selected = active == Some(name.as_str());
+        let mut row = widget::row()
+            .push(widget::text::body(profile_text(name)).width(Length::Fill))
+            .align_y(cosmic::iced::alignment::Vertical::Center);
+        if selected {
+            row = row.push(widget::icon::from_name("object-select-symbolic").size(16));
+        }
+        content = content.push(menu_button(row).on_press(Message::SetProfile(name.clone())));
+    }
+    content
+}
+
+fn brightness_section<'a>(
+    content: widget::Column<'a, Message>,
+    state: &'a AppModel,
+) -> widget::Column<'a, Message> {
+    let Some((value, max)) = state.system.brightness else {
+        return content;
+    };
+    let percent = state
+        .brightness_target
+        .unwrap_or_else(|| ((i64::from(value) * 100 + i64::from(max) / 2) / i64::from(max)) as i32);
+    content
+        .push(padded_control(widget::text::heading(fl!(
+            "header-brightness"
+        ))))
+        .push(padded_control(
+            widget::row()
+                .spacing(8.0)
+                .align_y(cosmic::iced::alignment::Vertical::Center)
+                .push(widget::icon::from_name("display-brightness-symbolic").size(16))
+                .push(
+                    widget::slider(1..=100, percent.clamp(1, 100), Message::SetBrightness)
+                        .on_release(Message::ReleaseBrightness),
+                )
+                .push(widget::text::body(format!("{percent} %")).width(Length::Fixed(48.0))),
+        ))
+        .push(divider())
+}
+
+/// Zeile mit Beschriftung (und optionaler Erläuterung) links, Schalter rechts.
+fn toggle_row<'a>(
+    label: String,
+    note: Option<String>,
+    on: bool,
+    message: Option<fn(bool) -> Message>,
+) -> Element<'a, Message> {
+    let mut text = widget::column()
+        .push(widget::text::body(label))
+        .width(Length::Fill);
+    if let Some(note) = note {
+        text = text.push(widget::text::caption(note));
+    }
+    padded_control(
+        widget::row()
+            .push(text)
+            .push(widget::toggler(on).on_toggle_maybe(message))
+            .align_y(cosmic::iced::alignment::Vertical::Center)
+            .spacing(8.0),
+    )
+    .into()
+}
+
+fn charge_limit_section<'a>(
+    content: widget::Column<'a, Message>,
     state: &'a AppModel,
 ) -> widget::Column<'a, Message> {
     let Some(limit) = state.snapshot.limit else {
@@ -511,7 +725,12 @@ fn charge_limit_section<'a>(
     };
     let control = &state.control;
     let idle = control.pending.is_none();
-    let shown = control.pending.map_or(limit.enabled, Write::limit_enabled);
+    let limit_on = control.pending.map_or(limit.enabled, Write::limit_enabled);
+    let full_once = match control.pending {
+        Some(Write::StartFullOnce) => true,
+        Some(Write::EndFullOnce { .. }) => false,
+        _ => control.full_once,
+    };
     let status = if limit.enabled {
         fl!(
             "status-active",
@@ -521,125 +740,46 @@ fn charge_limit_section<'a>(
     } else {
         fl!("status-limit-off")
     };
-    content = content.push(label_row(
-        fl!("label-cap"),
-        widget::toggler(shown).on_toggle_maybe(idle.then_some(Message::SetLimit)),
-    ));
-    content = content.push(padded_control(widget::text::caption(status)));
-
-    let button = if control.full_once {
-        content = content.push(padded_control(widget::text::body(
-            if control.restore_failed {
-                fl!("restore-failed")
-            } else {
-                fl!(
-                    "full-once-active",
-                    percent = (state.snapshot.percent as i64)
-                )
-            },
-        )));
-        widget::button::standard(fl!("button-cancel"))
-            .on_press_maybe(idle.then_some(Message::CancelFullOnce))
+    let note = if control.restore_failed {
+        Some(fl!("restore-failed"))
+    } else if full_once {
+        Some(fl!("full-once-active"))
     } else {
-        widget::button::standard(fl!("button-full-once"))
-            .on_press_maybe((idle && limit.enabled).then_some(Message::StartFullOnce))
+        None
     };
-    content.push(padded_control(button))
-}
-
-fn health_section<'a>(
-    mut content: widget::Column<'a, Message>,
-    state: &'a AppModel,
-) -> widget::Column<'a, Message> {
-    // Der Schalter ist zugleich die Überschrift des Abschnitts.
-    content = content.push(label_row(
-        fl!("label-health"),
-        widget::toggler(state.config.show_health).on_toggle(Message::SetShowHealth),
-    ));
-    if !state.config.show_health {
-        return content;
-    }
-    let details = if let Some(health) = state.snapshot.health() {
-        widget::column()
-            .push(widget::text::caption(format!(
-                "{} · {}",
-                health_grade_text(health.grade()),
-                fl!(
-                    "health-capacity",
-                    capacity = (health.capacity_percent as i64)
-                )
-            )))
-            .push(widget::text::caption(fl!(
-                "health-note",
-                design = (health.design_energy.round() as i64),
-                full = (health.energy_full.round() as i64)
-            )))
-            .push(widget::text::caption(fl!(
-                "health-cycles",
-                count = (health.cycle_count as i64)
-            )))
-    } else {
-        widget::column().push(widget::text::caption(fl!("no-battery")))
-    };
-    content.push(padded_control(details))
+    let can_toggle_full = idle && (control.full_once || limit.enabled);
+    content
+        .push(toggle_row(
+            fl!("label-cap"),
+            Some(status),
+            limit_on,
+            idle.then_some(Message::SetLimit as fn(bool) -> Message),
+        ))
+        .push(toggle_row(
+            fl!("label-full-once"),
+            note,
+            full_once,
+            can_toggle_full.then_some(Message::SetFullOnce as fn(bool) -> Message),
+        ))
 }
 
 fn build_popup_content(state: &AppModel) -> Element<'_, Message> {
     let spacing = theme::active().cosmic().spacing;
-    let config = &state.config;
-
     let mut content = widget::column()
         .padding([spacing.space_xxs, 0])
         .push(header_section(state))
         .push(divider());
 
-    content = charge_limit_section(content, state);
-    content = content.push(divider());
-
-    // Anzeigeoptionen.
-    content = content.push(label_row(
-        fl!("label-show-percentage"),
-        widget::toggler(config.show_percentage).on_toggle(Message::SetShowPercentage),
-    ));
-    let mut modes = widget::row().spacing(spacing.space_s);
-    for (mode, label) in [
-        (ColorMode::Status, fl!("color-status")),
-        (ColorMode::Gradient, fl!("color-gradient")),
-        (ColorMode::Mono, fl!("color-mono")),
-    ] {
-        modes = modes.push(widget::radio(
-            widget::text::body(label),
-            mode,
-            Some(config.color_mode),
-            Message::SetColorMode,
-        ));
+    if !state.system.profiles.is_empty() {
+        content = profile_section(content, state).push(divider());
     }
-    content = content.push(padded_control(
-        widget::column()
-            .spacing(spacing.space_xxs)
-            .push(widget::text::body(fl!("label-color-mode")))
-            .push(modes),
-    ));
-    content = content.push(label_row(
-        fl!("label-warnings"),
-        widget::toggler(config.warnings_enabled).on_toggle(Message::SetWarnings),
-    ));
-    content = content.push(label_row(
-        fl!("label-a11y-badges"),
-        widget::toggler(config.a11y_badges).on_toggle(Message::SetA11yBadges),
-    ));
-    content = content.push(label_row(
-        fl!("label-high-contrast"),
-        widget::toggler(config.a11y_high_contrast).on_toggle(Message::SetHighContrast),
-    ));
-    content = content.push(divider());
-
-    content = health_section(content, state);
-    content = content.push(divider());
-
-    content = content.push(
-        menu_button(widget::text::body(fl!("button-settings"))).on_press(Message::OpenSettings),
-    );
+    content = brightness_section(content, state);
+    content = charge_limit_section(content, state).push(divider());
+    content = content
+        .push(menu_button(widget::text::body(fl!("menu-battery"))).on_press(Message::OpenBattery))
+        .push(
+            menu_button(widget::text::body(fl!("menu-settings"))).on_press(Message::OpenSettings),
+        );
 
     // Scrollbar nur, falls der Bildschirm zu niedrig ist.
     state

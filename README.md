@@ -3,22 +3,41 @@
 Ein farbiger Batterie-Status-Applet für den **COSMIC**-Desktop, geschrieben in
 Rust mit `libcosmic`.
 
-## Features
+## Aufbau
 
-- **Farbiger Status im Panel** in den Farben des aktiven Themes: Gefahr
-  (kritisch), Warnung (niedrig), Erfolg (normal, begrenzt), Akzent (lädt),
-  violett (einmalig 100 %). Drei Modi: `status`, `gradient`, `mono`.
-- **Prozentanzeige** ein-/ausschaltbar (Standard: an), auch für vertikale Panels.
-- **Warnungen**: niedrig (< 20 %) und kritisch (< 10 %) nur im Akkubetrieb,
-  außerdem Ladebegrenzung erreicht, 100 % erreicht, Verschleiß und Fehler.
-- **Ladebegrenzung** ein-/ausschalten über UPower (`EnableChargeThreshold`).
-  Die Werte (z. B. 75/80) legt das System fest und sind nicht wählbar.
-- **Einmalig auf 100 % laden**: schaltet die Begrenzung aus und bei 99 %, beim
-  Abstecken oder bei Abbruch wieder ein. Übersteht einen Neustart; das
-  Wiedereinschalten passiert nur, solange das Applet läuft.
-- **Akku-Health**: Zyklen, aktuelle und Auslegungskapazität.
-- **A11y**: Text-Badges (`!`, `↯`, `80`, `100`, `∞`, `—`), High-Contrast- und
-  Monochrom-Modus.
+**Panel-Popup:** Akku (Stand, Status, Restzeit), Leistungsmodus,
+Display-Helligkeit, Ladebegrenzung, „Einmalig auf 100 % laden“ (Schalter).
+
+**Fenster „Akku-Gesundheit und Verlauf“** (`battery-status --battery`):
+Gesundheitswerte, Kapazitätsverlauf und Graphen für Ladestand, Leistung,
+CPU-Last und Helligkeit über 3 h, 24 h, 7 oder 30 Tage.
+
+**Fenster „Einstellungen“** (`battery-status --settings`): Prozentanzeige,
+Farben, Status-Badges, hoher Kontrast, Warnungen.
+
+## Verlauf
+
+Das Applet speichert jede Minute einen Messwert (30 Tage) und einmal täglich die
+Kapazität in `~/.local/share/battery-status/`. Beim ersten Start wird
+Ladestand und Leistung aus der UPower-Historie übernommen. CPU-Last und
+Helligkeit gibt es erst ab dann. Bei ausgeschaltetem Applet entstehen Lücken.
+
+## Restzeit
+
+UPower teilt die Energie durch die momentane Leistung. Das Applet mittelt die
+Leistung über 10 Minuten, rechnet beim Laden bis zur aktiven Grenze und nimmt
+oberhalb von 80 % langsameres Laden an (grobe Faktoren in `src/estimate.rs`).
+
+## Ladebegrenzung
+
+Über UPower (`EnableChargeThreshold`) nur ein- und ausschaltbar; die Werte
+(z. B. 75/80) legt das System fest. „Einmalig 100 %“ schaltet sie aus und bei
+99 %, beim Abstecken oder per Schalter wieder ein, solange das Applet läuft.
+
+## Warnungen
+
+Niedrig (< 20 %) und kritisch (< 10 %) nur im Akkubetrieb, außerdem Grenze
+erreicht, 100 % erreicht, Verschleiß und Fehler.
 
 ## Build & Test
 
@@ -46,7 +65,6 @@ warn_low = 20
 warn_critical = 10
 warning_cooldown_min = 5
 full_once = false        # intern: "einmalig 100 %" läuft
-show_health = true
 a11y_badges = true
 a11y_high_contrast = false
 ```
@@ -55,6 +73,8 @@ a11y_high_contrast = false
 
 - COSMIC-Desktop (Wayland)
 - UPower auf dem System-Bus
+- Für Leistungsmodus und Helligkeit: power-profiles-daemon und
+  cosmic-settings-daemon
 - Für die Ladebegrenzung: Hardware, für die UPower
   `ChargeThresholdSupported` meldet. Sonst zeigt das Popup nur einen Hinweis.
 

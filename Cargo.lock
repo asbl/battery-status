@@ -560,6 +560,7 @@ dependencies = [
 name = "battery-status"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dirs",
  "i18n-embed 0.15.4",
  "i18n-embed-fl 0.9.4",
