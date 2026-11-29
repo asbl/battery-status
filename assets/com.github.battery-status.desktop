@@ -1,0 +1,16 @@
+[Desktop Entry]
+Name=Battery Status
+GenericName=Battery Indicator
+GenericName[de]=Akku-Anzeige
+Comment=Colored battery indicator with health, warnings and charge thresholds
+Comment[de]=Farbige Akku-Anzeige mit Gesundheit, Warnungen und Ladeschwellen
+Type=Application
+Exec=battery-status
+Terminal=false
+Categories=X-COSMIC;System;Monitor;
+Keywords=COSMIC;battery;power;health;charge;limit;akku;applet;panel;
+Icon=battery-status
+StartupNotify=true
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=Auto

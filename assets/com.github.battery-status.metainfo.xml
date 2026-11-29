@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.github.battery-status</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Battery Status</name>
+  <summary>Colored battery indicator for COSMIC</summary>
+  <summary xml:lang="de">Farbige Akku-Anzeige für COSMIC</summary>
+  <description>
+    <p>A COSMIC panel applet showing battery state with configurable colors,
+    warnings, battery health and freely configurable charge thresholds.</p>
+    <p xml:lang="de">Ein COSMIC-Panel-Applet mit farbigem Akkustatus, Warnungen,
+    Akku-Gesundheit und frei konfigurierbaren Ladeschwellen.</p>
+  </description>
+  <launchable type="desktop-id">com.github.battery-status.desktop</launchable>
+  <provides>
+    <id>com.system76.CosmicApplet</id>
+  </provides>
+</component>
