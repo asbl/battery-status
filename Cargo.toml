@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Farbiger COSMIC-Batterie-Applet mit Health, Warnungen und freien Ladeschwellen"
-repository = "https://github.com/example/battery-status"
+repository = "https://github.com/asbl/battery-status"
 
 [dependencies]
 chrono = "0.4"
