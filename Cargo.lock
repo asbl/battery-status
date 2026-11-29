@@ -568,6 +568,7 @@ dependencies = [
  "notify-rust",
  "rust-embed",
  "serde",
+ "tiny-skia",
  "tokio",
  "toml 0.8.23",
  "tracing",

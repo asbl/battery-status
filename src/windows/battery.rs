@@ -1,13 +1,15 @@
 //! Akku-Fenster: Gesundheit und Verlauf.
 
 use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::widget::canvas::Canvas;
-use cosmic::iced::{Length, Size, Subscription};
+use cosmic::iced::widget::image::Handle;
+use cosmic::iced::{ContentFit, Length, Size, Subscription, alignment};
 use cosmic::prelude::*;
 use cosmic::widget::{self, settings};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::Duration;
 
-use super::chart::{Chart, Point2, downsample, nice_max};
+use super::chart::{self, Chart, LEFT, Point2, downsample, nice_max};
 use crate::app::health_grade_text;
 use crate::fl;
 use crate::history::{self, Capacity, Sample};
@@ -35,6 +37,15 @@ impl Range {
             Self::Month => 30 * 24 * 3600,
         }
     }
+
+    fn id(self) -> u64 {
+        match self {
+            Self::Hours3 => 0,
+            Self::Day => 1,
+            Self::Week => 2,
+            Self::Month => 3,
+        }
+    }
 }
 
 struct Window {
@@ -44,6 +55,10 @@ struct Window {
     capacity: Vec<Capacity>,
     range: Range,
     now: u64,
+    width: f32,
+    hover: Option<(u64, String)>,
+    /// Gerenderte Diagramme, damit Hover/Scrollen keine Neu-Renderings auslöst.
+    chart_cache: RefCell<HashMap<(u64, u64, u64, u32, u32, u64), Handle>>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +66,13 @@ enum Message {
     Battery(BatterySnapshot),
     Range(Range),
     Reload,
+    Resized(f32),
+    Hover {
+        id: u64,
+        x: f32,
+        width_px: f32,
+        chart: Chart,
+    },
 }
 
 fn clock(time: u64) -> String {
@@ -68,15 +90,27 @@ fn local(time: u64, format: &str) -> String {
 }
 
 impl Window {
+    fn colors(&self) -> (cosmic::iced::Color, cosmic::iced::Color) {
+        let theme = cosmic::theme::active();
+        (
+            theme.cosmic().background.on.into(),
+            theme.cosmic().accent_color().into(),
+        )
+    }
+
     fn chart(
         &self,
+        id: u64,
         title: String,
         unit: &'static str,
         max: Option<f64>,
         value: impl Fn(&Sample) -> Option<f64>,
         shade: bool,
+        from: u64,
+        to: u64,
+        gap: u64,
+        time_format: fn(u64) -> String,
     ) -> Element<'_, Message> {
-        let from = self.now.saturating_sub(self.range.secs());
         let points = downsample(
             self.samples.iter().filter_map(|s| {
                 Some(Point2 {
@@ -86,26 +120,109 @@ impl Window {
                 })
             }),
             from,
-            self.now,
+            to,
         );
         let max =
             max.unwrap_or_else(|| nice_max(points.iter().map(|p| p.value).fold(0.0, f64::max)));
-        draw(
+        let (ink, accent) = self.colors();
+        self.chart_ui(
+            id,
             title,
             Chart {
                 from,
-                to: self.now,
+                to,
                 max,
-                max_gap: (self.range.secs() / 150).max(600),
+                max_gap: gap,
                 unit,
-                time_format: if self.range.secs() > 24 * 3600 {
-                    date
-                } else {
-                    clock
-                },
+                time_format,
+                ink,
+                accent,
                 points,
             },
         )
+    }
+
+    /// Diagramm: links Wertbeschriftung, rechts das gerenderte Bild,
+    /// darunter Zeitbeschriftung. Beim Hover erscheint der Wert als Text.
+    fn chart_ui(&self, id: u64, title: String, chart: Chart) -> Element<'_, Message> {
+        let mut column = widget::column().spacing(2).push(widget::text::body(title));
+        if let Some((hover_id, text)) = &self.hover {
+            if *hover_id == id {
+                column = column.push(widget::text::caption(text.clone()));
+            }
+        }
+        if chart.points.is_empty() {
+            return column
+                .push(widget::text::caption(fl!("chart-empty")))
+                .into();
+        }
+
+        let spacing = cosmic::theme::active().cosmic().spacing;
+        let plot_h = 140.0;
+        // Etwas schmaler als das Fenster, damit die Anzeige nie hochskaliert wird.
+        let plot_w = (self.width - 2.0 * f32::from(spacing.space_m) - LEFT - 24.0).max(120.0);
+        let key = (
+            id,
+            chart.from,
+            chart.to,
+            plot_w as u32,
+            plot_h as u32,
+            chart.max.to_bits(),
+        );
+        let handle = self
+            .chart_cache
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| chart::render(&chart, Size::new(plot_w, plot_h)))
+            .clone();
+
+        let image = widget::Image::new(handle)
+            .content_fit(ContentFit::Fill)
+            .height(Length::Fixed(plot_h));
+        let width_px = plot_w;
+        let chart_clone = chart.clone();
+        let area = widget::MouseArea::new(image).on_move(move |position| Message::Hover {
+            id,
+            x: position.x,
+            width_px,
+            chart: chart_clone.clone(),
+        });
+
+        // y-Achsen-Beschriftung (oben, Mitte, unten).
+        let label = |value: f64| {
+            widget::text::caption(format!("{value:.0}"))
+                .align_x(alignment::Horizontal::Right)
+                .width(Length::Fill)
+        };
+        let gutter = widget::column()
+            .width(Length::Fixed(LEFT - 6.0))
+            .height(Length::Fixed(plot_h))
+            .push(label(chart.max))
+            .push(widget::Space::with_height(Length::Fill))
+            .push(label(chart.max / 2.0))
+            .push(widget::Space::with_height(Length::Fill))
+            .push(label(0.0));
+
+        // Zeitachse: vier Zeitpunkte gleichmäßig verteilt.
+        let mut time_row = widget::row();
+        for step in 0..=3u64 {
+            if step > 0 {
+                time_row = time_row.push(widget::Space::with_width(Length::Fill));
+            }
+            let time = chart.from + chart.to.saturating_sub(chart.from) * step / 3;
+            time_row = time_row.push(widget::text::caption((chart.time_format)(time)));
+        }
+
+        column
+            .push(
+                widget::row()
+                    .spacing(6)
+                    .push(gutter)
+                    .push(area)
+                    .align_y(alignment::Vertical::Center),
+            )
+            .push(time_row)
+            .into()
     }
 
     fn health(&self) -> Element<'_, Message> {
@@ -150,7 +267,9 @@ impl Window {
             })
             .collect();
         let max = nice_max(points.iter().map(|p| p.value).fold(0.0, f64::max));
-        draw(
+        let (ink, accent) = self.colors();
+        self.chart_ui(
+            4,
             fl!("chart-capacity"),
             Chart {
                 from: first.time,
@@ -159,24 +278,12 @@ impl Window {
                 max_gap: u64::MAX,
                 unit: "Wh",
                 time_format: |t| local(t, "%d.%m.%y"),
+                ink,
+                accent,
                 points,
             },
         )
     }
-}
-
-fn draw<'a>(title: String, chart: Chart) -> Element<'a, Message> {
-    let mut column = widget::column().spacing(2).push(widget::text::body(title));
-    if chart.points.is_empty() {
-        column = column.push(widget::text::caption(fl!("chart-empty")));
-    } else {
-        column = column.push(
-            Canvas::new(chart)
-                .width(Length::Fill)
-                .height(Length::Fixed(140.0)),
-        );
-    }
-    column.into()
 }
 
 impl cosmic::Application for Window {
@@ -202,6 +309,9 @@ impl cosmic::Application for Window {
             capacity: history::load_capacity(),
             range: Range::Day,
             now: history::now(),
+            width: 760.0,
+            hover: None,
+            chart_cache: RefCell::new(HashMap::new()),
         };
         window.set_header_title(fl!("title-battery"));
         let title = match window.core.main_window_id() {
@@ -217,7 +327,22 @@ impl cosmic::Application for Window {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Battery(snapshot) => self.snapshot = snapshot,
-            Message::Range(range) => self.range = range,
+            Message::Range(range) => {
+                self.range = range;
+                self.hover = None;
+            }
+            Message::Resized(width) => {
+                self.width = width;
+                self.chart_cache.borrow_mut().clear();
+            }
+            Message::Hover {
+                id,
+                x,
+                width_px,
+                chart,
+            } => {
+                self.hover = chart::hover_text(&chart, x, width_px).map(|text| (id, text));
+            }
             Message::Reload => {
                 self.samples = history::load_samples();
                 self.capacity = history::load_capacity();
@@ -231,7 +356,14 @@ impl cosmic::Application for Window {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        cosmic::iced::time::every(Duration::from_secs(60)).map(|_| Message::Reload)
+        let reload = cosmic::iced::time::every(Duration::from_secs(60)).map(|_| Message::Reload);
+        let resized = cosmic::iced::event::listen_with(|event, _status, _id| match event {
+            cosmic::iced::Event::Window(cosmic::iced::window::Event::Resized(size)) => {
+                Some(Message::Resized(size.width))
+            }
+            _ => None,
+        });
+        Subscription::batch([reload, resized])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -250,6 +382,13 @@ impl cosmic::Application for Window {
             };
             ranges = ranges.push(button.on_press(Message::Range(range)));
         }
+        let from = self.now.saturating_sub(self.range.secs());
+        let gap = (self.range.secs() / 150).max(600);
+        let time_format = if self.range.secs() > 24 * 3600 {
+            date
+        } else {
+            clock
+        };
         widget::scrollable(
             widget::column()
                 .spacing(spacing.space_m)
@@ -261,20 +400,52 @@ impl cosmic::Application for Window {
                 .push(widget::text::heading(fl!("section-history")))
                 .push(ranges)
                 .push(self.chart(
+                    self.range.id(),
                     fl!("chart-charge"),
                     "%",
                     Some(100.0),
                     |s| Some(s.percent),
                     true,
+                    from,
+                    self.now,
+                    gap,
+                    time_format,
                 ))
-                .push(self.chart(fl!("chart-power"), "W", None, |s| s.watts, false))
-                .push(self.chart(fl!("chart-cpu"), "%", Some(100.0), |s| s.cpu, false))
                 .push(self.chart(
+                    self.range.id() + 10,
+                    fl!("chart-power"),
+                    "W",
+                    None,
+                    |s| s.watts,
+                    false,
+                    from,
+                    self.now,
+                    gap,
+                    time_format,
+                ))
+                .push(self.chart(
+                    self.range.id() + 20,
+                    fl!("chart-cpu"),
+                    "%",
+                    Some(100.0),
+                    |s| s.cpu,
+                    false,
+                    from,
+                    self.now,
+                    gap,
+                    time_format,
+                ))
+                .push(self.chart(
+                    self.range.id() + 30,
                     fl!("chart-brightness"),
                     "%",
                     Some(100.0),
                     |s| s.brightness,
                     false,
+                    from,
+                    self.now,
+                    gap,
+                    time_format,
                 )),
         )
         .into()
