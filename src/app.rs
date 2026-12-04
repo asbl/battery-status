@@ -411,10 +411,13 @@ impl AppModel {
             Instant::now(),
         );
         match alert {
-            Some(Alert::Low) => notify::low(self.snapshot.percent),
-            Some(Alert::Critical) => notify::critical(self.snapshot.percent),
+            // COSMIC warnt selbst bei leerem Akku; sonst käme alles doppelt.
+            Some(Alert::Low) if self.config.charge_warnings => notify::low(self.snapshot.percent),
+            Some(Alert::Critical) if self.config.charge_warnings => {
+                notify::critical(self.snapshot.percent)
+            }
             Some(Alert::LimitReached) => notify::cap_reached(self.snapshot.percent),
-            None => {}
+            Some(Alert::Low | Alert::Critical) | None => {}
         }
 
         if self.config.warnings_enabled

@@ -36,8 +36,9 @@ oberhalb von 80 % langsameres Laden an (grobe Faktoren in `src/estimate.rs`).
 
 ## Warnungen
 
-Niedrig (< 20 %) und kritisch (< 10 %) nur im Akkubetrieb, außerdem Grenze
-erreicht, 100 % erreicht, Verschleiß und Fehler.
+Grenze erreicht, 100 % erreicht, Verschleiß und Fehler. Eigene Warnungen bei
+niedrigem (< 20 %) und kritischem (< 10 %) Akku nur im Akkubetrieb und nur, wenn
+`charge_warnings` an ist – standardmäßig aus, weil COSMIC selbst schon warnt.
 
 ## Build & Test
 
@@ -61,6 +62,7 @@ version = 1
 show_percentage = true
 color_mode = "status"
 warnings_enabled = true
+charge_warnings = false  # eigene Niedrig-/Kritisch-Meldungen
 warn_low = 20
 warn_critical = 10
 warning_cooldown_min = 5

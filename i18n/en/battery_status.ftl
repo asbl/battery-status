@@ -17,6 +17,7 @@ color-status = By status
 color-gradient = Gradient
 color-mono = Monochrome
 label-warnings = Warnings
+label-charge-warnings = Own low-battery warnings (COSMIC already warns)
 label-cap = Charge limit
 full-once-active = Limit is off until the battery is full
 status-active = Limit active ({ $start }/{ $end })
