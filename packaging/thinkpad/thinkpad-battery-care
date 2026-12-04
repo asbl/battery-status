@@ -1,0 +1,113 @@
+#!/usr/bin/bash
+set -eu
+
+power_supply=${POWER_SUPPLY_ROOT:-/sys/class/power_supply}
+state=${BATTERY_CARE_STATE:-/run/thinkpad-battery-care}
+battery=$power_supply/BAT0
+start_threshold=$battery/charge_control_start_threshold
+end_threshold=$battery/charge_control_end_threshold
+behaviour=$battery/charge_behaviour
+
+read_policy() {
+    local policy
+    policy=$("${BATTERY_CARE_BUSCTL:-busctl}" --system --timeout=2s get-property \
+        org.freedesktop.UPower /org/freedesktop/UPower/devices/battery_BAT0 \
+        org.freedesktop.UPower.Device ChargeThresholdEnabled ChargeStartThreshold ChargeEndThreshold) ||
+        return 1
+    [[ $policy =~ ^b\ true$'\n'u\ ([0-9]{1,2})$'\n'u\ ([0-9]{1,2})$ ]] || return 1
+    start=${BASH_REMATCH[1]}
+    stop=${BASH_REMATCH[2]}
+    (( start < stop ))
+}
+
+set_behaviour() {
+    local current
+    current=$(<"$behaviour")
+    if [[ $current != *"[$1]"* ]]; then
+        printf '%s\n' "$1" > "$behaviour"
+        printf 'Charge behaviour set to %s\n' "$1"
+    fi
+}
+
+refresh_thresholds() {
+    local current_start
+    current_start=$(<"$start_threshold")
+    # The controller rejects an end threshold lower than its current start.
+    if (( current_start > stop )); then
+        printf '%s\n' "$start" > "$start_threshold"
+    fi
+    printf '%s\n' "$stop" > "$end_threshold"
+    printf '%s\n' "$start" > "$start_threshold"
+}
+
+adjust() {
+    local capacity online
+    capacity=$(<"$battery/capacity")
+    online=$(<"$power_supply/AC/online")
+    if ! read_policy; then
+        set_behaviour auto
+        return
+    fi
+    if [[ ${1:-} == wake ]] &&
+        [[ $(<"$start_threshold") != "$start" || $(<"$end_threshold") != "$stop" ]]; then
+        refresh_thresholds
+    fi
+    if [[ $online == 1 ]] && (( capacity > stop )); then
+        set_behaviour force-discharge
+    else
+        set_behaviour auto
+    fi
+}
+
+mkdir -p "$state"
+exec 9>"$state/lock"
+
+case ${1:-} in
+    run)
+        while true; do
+            flock 9
+            if [[ ! -e $state/suspended ]]; then
+                adjust
+                touch "$state/active"
+            fi
+            flock -u 9
+            sleep 15
+        done
+        ;;
+    before-sleep)
+        flock 9
+        [[ -e $state/active ]] || exit 0
+        touch "$state/suspended"
+        # Nobody can stop forced discharge at the threshold during standby.
+        set_behaviour auto
+        if read_policy; then
+            refresh_thresholds
+            capacity=$(<"$battery/capacity")
+            if (( capacity >= stop )); then
+                set_behaviour inhibit-charge
+            fi
+        fi
+        ;;
+    after-sleep)
+        flock 9
+        [[ -e $state/suspended ]] || exit 0
+        rm -f "$state/suspended"
+        if [[ -e $state/active ]]; then
+            adjust wake
+        else
+            set_behaviour auto
+        fi
+        ;;
+    reset)
+        flock 9
+        rm -f "$state/active"
+        # Leave the standby setting in place until the wake hook runs.
+        if [[ ! -e $state/suspended ]]; then
+            set_behaviour auto
+        fi
+        ;;
+    *)
+        printf '%s\n' 'Usage: thinkpad-battery-care {run|before-sleep|after-sleep|reset}' >&2
+        exit 2
+        ;;
+esac

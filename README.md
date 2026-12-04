@@ -34,6 +34,12 @@ oberhalb von 80 % langsameres Laden an (grobe Faktoren in `src/estimate.rs`).
 (z. B. 75/80) legt das System fest. „Einmalig 100 %“ schaltet sie aus und bei
 99 %, beim Abstecken oder per Schalter wieder ein, solange das Applet läuft.
 
+Auf unterstützten ThinkPads startet **Standby-Schutz und Entladen einrichten**
+im Panel-Popup die einmalige Installation mit Administratorrechten. Der
+Schalter **Ladebegrenzung** steuert danach auch den Standby-Schutz und das
+aktive Entladen am Netzteil bis zur Ladegrenze. **Einmalig auf 100 % laden**
+setzt den Schutz für diesen Ladezyklus aus.
+
 ## Warnungen
 
 Grenze erreicht, 100 % erreicht, Verschleiß und Fehler. Eigene Warnungen bei

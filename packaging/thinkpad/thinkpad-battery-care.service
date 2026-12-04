@@ -1,0 +1,15 @@
+[Unit]
+Description=ThinkPad battery charge and discharge limits
+ConditionPathExists=/sys/class/power_supply/BAT0/charge_behaviour
+
+[Service]
+RuntimeDirectory=thinkpad-battery-care
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/sbin/thinkpad-battery-care run
+ExecStopPost=/usr/local/sbin/thinkpad-battery-care reset
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target
