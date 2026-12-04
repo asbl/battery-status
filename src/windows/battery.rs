@@ -48,6 +48,9 @@ impl Range {
     }
 }
 
+/// Cache-Schlüssel: (Chart-Id, von, bis, Breite, Höhe, max als Bits).
+type CacheKey = (u64, u64, u64, u32, u32, u64);
+
 struct Window {
     core: Core,
     snapshot: BatterySnapshot,
@@ -58,7 +61,7 @@ struct Window {
     width: f32,
     hover: Option<(u64, String)>,
     /// Gerenderte Diagramme, damit Hover/Scrollen keine Neu-Renderings auslöst.
-    chart_cache: RefCell<HashMap<(u64, u64, u64, u32, u32, u64), Handle>>,
+    chart_cache: RefCell<HashMap<CacheKey, Handle>>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +101,7 @@ impl Window {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn chart(
         &self,
         id: u64,
@@ -146,10 +150,10 @@ impl Window {
     /// darunter Zeitbeschriftung. Beim Hover erscheint der Wert als Text.
     fn chart_ui(&self, id: u64, title: String, chart: Chart) -> Element<'_, Message> {
         let mut column = widget::column().spacing(2).push(widget::text::body(title));
-        if let Some((hover_id, text)) = &self.hover {
-            if *hover_id == id {
-                column = column.push(widget::text::caption(text.clone()));
-            }
+        if let Some((hover_id, text)) = &self.hover
+            && *hover_id == id
+        {
+            column = column.push(widget::text::caption(text.clone()));
         }
         if chart.points.is_empty() {
             return column
@@ -347,6 +351,8 @@ impl cosmic::Application for Window {
                 self.samples = history::load_samples();
                 self.capacity = history::load_capacity();
                 self.now = history::now();
+                // Der Cache-Schlüssel enthält die Daten nicht; nach neuen Daten leeren.
+                self.chart_cache.borrow_mut().clear();
                 return Task::perform(upower::read_snapshot(), |s| {
                     cosmic::Action::App(Message::Battery(s))
                 });

@@ -21,6 +21,9 @@ pub struct Config {
     pub show_percentage: bool,
     pub color_mode: ColorMode,
     pub warnings_enabled: bool,
+    /// Eigene "niedrig"/"kritisch"-Meldungen. Standardmäßig aus, weil COSMIC
+    /// (cosmic-settings-daemon) bereits selbst vor leerem Akku warnt.
+    pub charge_warnings: bool,
     pub warn_low: u32,
     pub warn_critical: u32,
     pub warning_cooldown_min: u64,
@@ -39,6 +42,7 @@ impl Default for Config {
             show_percentage: true,
             color_mode: ColorMode::Status,
             warnings_enabled: true,
+            charge_warnings: false,
             warn_low: 20,
             warn_critical: 10,
             warning_cooldown_min: 5,
@@ -129,6 +133,13 @@ mod tests {
         };
         c.sanitize();
         assert!(c.warn_low >= c.warn_critical);
+    }
+
+    #[test]
+    fn charge_warnings_off_for_existing_configs() {
+        let c: Config = toml::from_str("warnings_enabled = true").unwrap();
+        assert!(c.warnings_enabled);
+        assert!(!c.charge_warnings);
     }
 
     #[test]

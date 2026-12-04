@@ -22,6 +22,7 @@ enum Message {
     ShowPercentage(bool),
     Color(ColorMode),
     Warnings(bool),
+    ChargeWarnings(bool),
     Badges(bool),
     HighContrast(bool),
     PowerSettings,
@@ -60,6 +61,7 @@ impl cosmic::Application for Window {
             Message::ShowPercentage(v) => Box::new(move |c| c.show_percentage = v),
             Message::Color(v) => Box::new(move |c| c.color_mode = v),
             Message::Warnings(v) => Box::new(move |c| c.warnings_enabled = v),
+            Message::ChargeWarnings(v) => Box::new(move |c| c.charge_warnings = v),
             Message::Badges(v) => Box::new(move |c| c.a11y_badges = v),
             Message::HighContrast(v) => Box::new(move |c| c.a11y_high_contrast = v),
             Message::PowerSettings => {
@@ -116,6 +118,13 @@ impl cosmic::Application for Window {
                 fl!("label-warnings"),
                 c.warnings_enabled,
                 Message::Warnings,
+            ))
+            .add(settings::item(
+                fl!("label-charge-warnings"),
+                widget::toggler(c.warnings_enabled && c.charge_warnings).on_toggle_maybe(
+                    c.warnings_enabled
+                        .then_some(Message::ChargeWarnings as fn(bool) -> Message),
+                ),
             ));
 
         widget::scrollable(

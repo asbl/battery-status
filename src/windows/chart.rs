@@ -194,7 +194,9 @@ pub fn render(chart: &Chart, size: Size) -> Handle {
     // tiny-skia liefert premultipliziertes RGBA; iced erwartet unpremultipliert.
     let unpremultiplied: Vec<u8> = pix
         .data()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| {
             let c = sk::PremultipliedColorU8::from_rgba(p[0], p[1], p[2], p[3])
                 .map(|c| c.demultiply())

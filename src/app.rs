@@ -5,6 +5,7 @@ use cosmic::prelude::*;
 use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::theme;
 use cosmic::widget;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -47,6 +48,7 @@ pub struct AppModel {
     cpu: CpuLoad,
     settings_window: Option<Child>,
     battery_window: Option<Child>,
+    setup_window: Option<Child>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +70,7 @@ pub enum Message {
     ConfigChanged,
     OpenSettings,
     OpenBattery,
+    OpenBatteryCareSetup,
     Noop,
 }
 
@@ -113,6 +116,7 @@ impl cosmic::Application for AppModel {
             cpu: CpuLoad::default(),
             settings_window: None,
             battery_window: None,
+            setup_window: None,
         };
         let prepare = Task::perform(history::prepare(), |()| cosmic::Action::App(Message::Noop));
         (app, prepare)
@@ -355,6 +359,31 @@ impl cosmic::Application for AppModel {
                 return self.close_popup();
             }
 
+            Message::OpenBatteryCareSetup => {
+                let Some(installer) = battery_care_installer() else {
+                    return Task::none();
+                };
+                let result = launch_window(
+                    &mut self.setup_window,
+                    Command::new("/usr/bin/cosmic-term")
+                        .args(["--no-daemon", "-e", "/usr/bin/bash", "-c"])
+                        .arg(
+                            r#"/usr/bin/sudo -- "$1" && exit 0
+printf '\n%s\n' "$2"
+read -r _"#,
+                        )
+                        .arg("battery-care-setup")
+                        .arg(installer)
+                        .arg(fl!("battery-care-setup-failed")),
+                );
+                if let Err(error) = result {
+                    tracing::warn!("Akku-Einrichtung konnte nicht geöffnet werden: {error}");
+                    self.status_message = Some(fl!("status-error"));
+                    return Task::none();
+                }
+                return self.close_popup();
+            }
+
             Message::Noop => {}
         }
         Task::none()
@@ -411,10 +440,13 @@ impl AppModel {
             Instant::now(),
         );
         match alert {
-            Some(Alert::Low) => notify::low(self.snapshot.percent),
-            Some(Alert::Critical) => notify::critical(self.snapshot.percent),
+            // COSMIC warnt selbst bei leerem Akku; sonst käme alles doppelt.
+            Some(Alert::Low) if self.config.charge_warnings => notify::low(self.snapshot.percent),
+            Some(Alert::Critical) if self.config.charge_warnings => {
+                notify::critical(self.snapshot.percent)
+            }
             Some(Alert::LimitReached) => notify::cap_reached(self.snapshot.percent),
-            None => {}
+            Some(Alert::Low | Alert::Critical) | None => {}
         }
 
         if self.config.warnings_enabled
@@ -582,25 +614,39 @@ fn raw_brightness(percent: i32, max: i32) -> i32 {
 
 /// Startet das eigene Programm als Fenster, höchstens einmal je Art.
 fn open_window(child: &mut Option<Child>, argument: &str) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if let Err(error) = launch_window(child, Command::new(exe).arg(argument)) {
+        tracing::warn!("Fenster konnte nicht geöffnet werden: {error}");
+    }
+}
+
+fn launch_window(child: &mut Option<Child>, command: &mut Command) -> std::io::Result<()> {
     if child
         .as_mut()
         .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     {
-        return;
+        return Ok(());
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
     // Die Panel-Sockets gehören nur dem Applet.
-    match Command::new(exe)
-        .arg(argument)
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("X_PRIVILEGED_WAYLAND_SOCKET")
-        .spawn()
-    {
-        Ok(c) => *child = Some(c),
-        Err(e) => tracing::warn!("Fenster konnte nicht geöffnet werden: {e}"),
+    *child = Some(
+        command
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("X_PRIVILEGED_WAYLAND_SOCKET")
+            .spawn()?,
+    );
+    Ok(())
+}
+
+fn battery_care_installer() -> Option<PathBuf> {
+    let behaviour =
+        std::fs::read_to_string("/sys/class/power_supply/BAT0/charge_behaviour").ok()?;
+    if !behaviour.contains("force-discharge") || !behaviour.contains("inhibit-charge") {
+        return None;
     }
+    let path = dirs::data_dir()?.join("battery-status/thinkpad/install.sh");
+    path.is_file().then_some(path)
 }
 
 fn divider<'a>() -> Element<'a, Message> {
@@ -748,6 +794,7 @@ fn charge_limit_section<'a>(
         None
     };
     let can_toggle_full = idle && (control.full_once || limit.enabled);
+    let care_active = Path::new("/run/thinkpad-battery-care/active").is_file();
     content
         .push(toggle_row(
             fl!("label-cap"),
@@ -755,12 +802,22 @@ fn charge_limit_section<'a>(
             limit_on,
             idle.then_some(Message::SetLimit as fn(bool) -> Message),
         ))
+        .push_maybe(
+            (limit_on && care_active)
+                .then(|| padded_control(widget::text::caption(fl!("status-thinkpad-care")))),
+        )
         .push(toggle_row(
             fl!("label-full-once"),
             note,
             full_once,
             can_toggle_full.then_some(Message::SetFullOnce as fn(bool) -> Message),
         ))
+        .push_maybe(
+            (!care_active && battery_care_installer().is_some()).then(|| {
+                menu_button(widget::text::body(fl!("battery-care-setup")))
+                    .on_press(Message::OpenBatteryCareSetup)
+            }),
+        )
 }
 
 fn build_popup_content(state: &AppModel) -> Element<'_, Message> {
