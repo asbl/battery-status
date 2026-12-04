@@ -11,7 +11,15 @@ battery=/sys/class/power_supply/BAT0
 for attribute in charge_behaviour charge_control_start_threshold charge_control_end_threshold; do
     test -w "$battery/$attribute"
 done
-test -r /sys/class/power_supply/AC/online
+# Das Netzteil heißt nicht überall "AC" (z. B. ADP1).
+ac_online=
+for supply in /sys/class/power_supply/*/; do
+    if [[ -r ${supply}type && $(<"${supply}type") == Mains && -r ${supply}online ]]; then
+        ac_online=${supply}online
+        break
+    fi
+done
+test -n "$ac_online"
 grep -qw force-discharge "$battery/charge_behaviour"
 grep -qw inhibit-charge "$battery/charge_behaviour"
 
